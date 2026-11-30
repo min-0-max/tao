@@ -57,7 +57,6 @@ extern "C" {
     context: *mut CFRunLoopSourceContext,
   ) -> CFRunLoopSourceRef;
   pub fn CFRunLoopAddSource(rl: CFRunLoopRef, source: CFRunLoopSourceRef, mode: CFRunLoopMode);
-  #[allow(dead_code)]
   pub fn CFRunLoopSourceInvalidate(source: CFRunLoopSourceRef);
   pub fn CFRunLoopSourceSignal(source: CFRunLoopSourceRef);
 
