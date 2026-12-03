@@ -12,6 +12,7 @@ use std::{
   panic::{catch_unwind, resume_unwind, RefUnwindSafe, UnwindSafe},
   process, ptr,
   rc::{Rc, Weak},
+  sync::Arc,
 };
 
 use crossbeam_channel::{self as channel, Receiver, Sender};
@@ -300,23 +301,35 @@ pub fn stop_app_on_panic<F: FnOnce() -> R + UnwindSafe, R>(
 
 pub struct Proxy<T> {
   sender: Sender<T>,
-  source: CFRunLoopSourceRef,
+  source: Arc<ProxySource>,
+}
+
+/// The run loop source of the main thread that every clone of one proxy shares. A clone that added a source of its own would
+/// wake the main thread at each clone and leave its source in the main run loop after its end.
+struct ProxySource(CFRunLoopSourceRef);
+
+unsafe impl Send for ProxySource {}
+unsafe impl Sync for ProxySource {}
+
+impl Drop for ProxySource {
+  fn drop(&mut self) {
+    unsafe {
+      // The invalidation removes the source from the main run loop, which retains it while it is added.
+      CFRunLoopSourceInvalidate(self.0);
+      CFRelease(self.0 as _);
+    }
+  }
 }
 
 unsafe impl<T: Send> Send for Proxy<T> {}
 unsafe impl<T: Send> Sync for Proxy<T> {}
 
-impl<T> Drop for Proxy<T> {
-  fn drop(&mut self) {
-    unsafe {
-      CFRelease(self.source as _);
-    }
-  }
-}
-
 impl<T> Clone for Proxy<T> {
   fn clone(&self) -> Self {
-    Proxy::new(self.sender.clone())
+    Proxy {
+      sender: self.sender.clone(),
+      source: Arc::clone(&self.source),
+    }
   }
 }
 
@@ -335,8 +348,16 @@ impl<T> Proxy<T> {
       CFRunLoopAddSource(rl, source, kCFRunLoopCommonModes);
       CFRunLoopWakeUp(rl);
 
-      Proxy { sender, source }
+      Proxy {
+        sender,
+        source: Arc::new(ProxySource(source)),
+      }
     }
+  }
+
+  #[cfg(test)]
+  fn source_ref(&self) -> CFRunLoopSourceRef {
+    self.source.0
   }
 
   pub fn send_event(&self, event: T) -> Result<(), EventLoopClosed<T>> {
@@ -346,10 +367,49 @@ impl<T> Proxy<T> {
       .map_err(|channel::SendError(x)| EventLoopClosed(x))?;
     unsafe {
       // let the main thread know there's a new event
-      CFRunLoopSourceSignal(self.source);
+      CFRunLoopSourceSignal(self.source.0);
       let rl = CFRunLoopGetMain();
       CFRunLoopWakeUp(rl);
     }
     Ok(())
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  extern "C" {
+    fn CFRunLoopContainsSource(
+      rl: CFRunLoopRef,
+      source: CFRunLoopSourceRef,
+      mode: CFRunLoopMode,
+    ) -> u8;
+    fn CFRetain(cftype: *const c_void) -> *const c_void;
+  }
+
+  // A clone of a proxy adds no source to the main run loop, so it does not wake the main thread, and the end of the last proxy
+  // removes the source that the proxies shared from the run loop.
+  #[test]
+  fn proxy_clones_share_one_main_run_loop_source() {
+    let (sender, _receiver) = channel::unbounded::<()>();
+    let proxy = Proxy::new(sender);
+    let clone = proxy.clone();
+    let source = proxy.source_ref();
+    assert_eq!(
+      clone.source_ref(),
+      source,
+      "a clone adds a source of its own to the main run loop"
+    );
+    unsafe { CFRetain(source as _) };
+    drop(proxy);
+    drop(clone);
+    let contained =
+      unsafe { CFRunLoopContainsSource(CFRunLoopGetMain(), source, kCFRunLoopCommonModes) };
+    unsafe { CFRelease(source as _) };
+    assert_eq!(
+      contained, 0,
+      "the source stays in the main run loop after the last proxy ended"
+    );
   }
 }
